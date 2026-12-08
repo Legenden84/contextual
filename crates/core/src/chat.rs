@@ -260,9 +260,31 @@ impl ThreadState {
         self.commands.get(call)
     }
 
+    /// Automatic continuation must not close a sibling proposal that still awaits Run
+    /// or Skip. This checks decisions only; the app also checks pending results and I/O.
+    pub fn command_decisions_complete(&self) -> bool {
+        let (turn, calls) = self.unanswered_calls();
+        let Some(turn) = turn else {
+            return false;
+        };
+        !calls.is_empty()
+            && calls.iter().all(|asked| {
+                let call = CallId {
+                    turn: turn.to_owned(),
+                    call: asked.call_id.clone(),
+                };
+                self.commands.get(&call).is_some_and(|record| {
+                    matches!(
+                        record.status(),
+                        RecordStatus::Rejected | RecordStatus::Unusable | RecordStatus::Finished(_)
+                    )
+                })
+            })
+    }
+
     /// Decides, without changing anything, what every unanswered call will be told when
-    /// the conversation continues. `shared` holds the results the user explicitly chose to
-    /// share, by provider call identity.
+    /// the conversation continues. `shared` holds captured results from approved runs,
+    /// or explicitly edited results, by provider call identity.
     ///
     /// A rejected proposal is reported as rejected. A call that could never be a command,
     /// or that the user has not decided on, is reported as not run, which closes it. A
@@ -2280,6 +2302,72 @@ mod tests {
             // The undecided proposal is closed: it can no longer be started.
             assert_eq!(thread.commands.records()[3].status(), RecordStatus::NotRun);
             assert_eq!(thread.transcript.len(), 2 + 4 + 1);
+        }
+
+        #[test]
+        fn automatic_results_wait_for_sibling_decisions_and_keep_the_output() {
+            let mut thread = asked(vec![call("call_1", "cargo"), call("call_2", "git")]);
+            let first = id_of(&thread, "call_1");
+            let second = id_of(&thread, "call_2");
+            assert!(!thread.command_decisions_complete());
+
+            let invocation = InvocationId::new();
+            let request = thread.command(&first).unwrap().request().unwrap().clone();
+            thread
+                .commands
+                .begin(&first, invocation.clone(), request, NOW)
+                .unwrap();
+            assert!(!thread.command_decisions_complete());
+
+            let mut result = ran(ExecutionStatus::Failure);
+            result.exit_code = Some(3);
+            result.output.stderr.text = "test failure\n".into();
+            thread
+                .commands
+                .finish(&first, &invocation, &result, NOW)
+                .unwrap();
+            let attempt = thread.command(&first).unwrap().attempts.last().unwrap();
+            let shared = BTreeMap::from([(
+                first.call.clone(),
+                SharedResult::captured(&first, attempt, &result),
+            )]);
+
+            // Finishing the first command must not implicitly skip the second.
+            assert!(!thread.command_decisions_complete());
+            thread.commands.reject(&second, NOW).unwrap();
+            assert!(thread.command_decisions_complete());
+
+            let answers = thread.plan_answers(&shared).unwrap();
+            let request = next_request(&thread, &answers);
+            let output: serde_json::Value =
+                serde_json::from_str(&request.tool_results[0].output).unwrap();
+            assert_eq!(output["status"], "failure");
+            assert_eq!(output["exitCode"], 3);
+            assert_eq!(output["stdout"]["text"], "PRIVATE-OUTPUT\n");
+            assert_eq!(output["stderr"]["text"], "test failure\n");
+            assert_eq!(answers[1].result.status, "rejected");
+
+            // Preparing a request does not consume results, so a failed send can retry.
+            assert_eq!(thread.plan_answers(&shared).unwrap(), answers);
+            thread
+                .record_command_round(
+                    answers,
+                    None,
+                    "system",
+                    false,
+                    "The test failed.".into(),
+                    Vec::new(),
+                    None,
+                    &Location::Local,
+                    NOW,
+                )
+                .unwrap();
+            assert!(!thread.command_decisions_complete());
+            let saved = SavedThread::new(thread, Vec::new());
+            let restored: SavedThread =
+                serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+            assert_eq!(restored, saved);
+            assert!(serde_json::to_string(&restored).unwrap().contains("test failure"));
         }
 
         #[test]

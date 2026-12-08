@@ -258,6 +258,30 @@ impl ChatPanel {
                     this.list.splice(n - 1..n, 1);
                 }
                 this.rendered = n;
+                if chat.auto_continue_ready() {
+                    let generation = chat.thread_generation;
+                    let panel = cx.entity().downgrade();
+                    // Leave the observation before updating the chat. Recheck when this
+                    // runs: other notifications or a user action may already have sent it.
+                    cx.defer(move |cx| {
+                        panel
+                            .update(cx, |panel, cx| {
+                                let chat = panel.chat.read(cx);
+                                if chat.thread_generation != generation
+                                    || !chat.auto_continue_ready()
+                                {
+                                    return;
+                                }
+                                let Some((env, rules)) = panel.available_send_env(cx) else {
+                                    return;
+                                };
+                                panel.chat.update(cx, |chat, cx| {
+                                    chat.continue_commands(env, rules, cx);
+                                });
+                            })
+                            .ok();
+                    });
+                }
                 cx.notify();
             }),
             cx.observe(&diffs, |_, _, cx| cx.notify()),
@@ -431,14 +455,24 @@ impl ChatPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(SendEnv, Vec<contextual_core::logic::types::Rule>)> {
+        if let Some(env) = self.available_send_env(cx) {
+            return Some(env);
+        }
+        self.attachment_menu_open = false;
+        self.settings_prompt_open = true;
+        window.focus(&self.settings_open_focus, cx);
+        cx.notify();
+        None
+    }
+
+    /// Automatic continuations use current settings without moving focus or opening a
+    /// dialog. If configuration is unavailable, the existing Continue action remains.
+    fn available_send_env(
+        &self,
+        cx: &App,
+    ) -> Option<(SendEnv, Vec<contextual_core::logic::types::Rule>)> {
         let a = self.app.read(cx);
-        let Some(config) = a.config.clone() else {
-            self.attachment_menu_open = false;
-            self.settings_prompt_open = true;
-            window.focus(&self.settings_open_focus, cx);
-            cx.notify();
-            return None;
-        };
+        let config = a.config.clone()?;
         let p = self.project.read(cx);
         let chat = self.chat.read(cx);
         let deployment = a.deployment();

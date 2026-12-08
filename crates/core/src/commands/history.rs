@@ -297,9 +297,12 @@ impl CommandHistory {
         let Proposal::Command { request: proposed } = &record.proposal else {
             return Err(Error::conflict("This call is not a command."));
         };
-        if record.rejected_at.is_some() || record.attempts.len() >= MAX_ATTEMPTS {
+        if record.answered.is_some()
+            || record.rejected_at.is_some()
+            || record.attempts.len() >= MAX_ATTEMPTS
+        {
             return Err(Error::conflict(
-                "This proposal was rejected or has been attempted too often.",
+                "This proposal was answered, rejected or has been attempted too often.",
             ));
         }
         record.attempts.push(Attempt {
@@ -538,6 +541,21 @@ impl SharedResult {
             call,
             "notShared",
             "The user ran this command and did not share its result.",
+        )
+    }
+
+    /// The outcome and both bounded output streams of a user-approved attempt.
+    /// No additional sharing confirmation is required after Run.
+    pub fn captured(call: &CallId, attempt: &Attempt, result: &ExecutionResult) -> Self {
+        Self::observed(
+            call,
+            attempt,
+            result,
+            &ShareChoice {
+                stdout: true,
+                stderr: true,
+                ..ShareChoice::default()
+            },
         )
     }
 
@@ -826,6 +844,67 @@ mod tests {
         }
         let skipped = SharedResult::not_run(&call, "The user had not decided.");
         assert!(matches!(skipped.answer(None), Answer::NotRun { .. }));
+    }
+
+    #[test]
+    fn approved_attempts_include_both_captured_streams_without_another_choice() {
+        let attempt = Attempt {
+            invocation: InvocationId::new(),
+            request: request("cargo"),
+            edited: true,
+            started_at: NOW.into(),
+            finished_at: Some(NOW.into()),
+            observed: None,
+        };
+        for status in [
+            ExecutionStatus::Success,
+            ExecutionStatus::Failure,
+            ExecutionStatus::Cancelled,
+            ExecutionStatus::TimedOut,
+            ExecutionStatus::FailedToStart,
+            ExecutionStatus::Unknown,
+        ] {
+            let observed = result(status);
+            let shared = SharedResult::captured(&call("call_1"), &attempt, &observed);
+            let output: serde_json::Value = serde_json::from_str(&shared.to_output()).unwrap();
+
+            assert_eq!(output["status"], serde_json::to_value(status).unwrap());
+            assert_eq!(output["stdout"]["text"], observed.output.stdout.text);
+            assert_eq!(output["stderr"]["text"], observed.output.stderr.text);
+            assert_eq!(output["stdout"]["truncated"], true);
+            assert_eq!(output["stdout"]["omitted"], false);
+            assert_eq!(output["stderr"]["omitted"], false);
+            assert_eq!(
+                shared.answer(Some(&attempt.invocation)),
+                Answer::Outcome {
+                    invocation: attempt.invocation.clone(),
+                    stdout_shared: true,
+                    stderr_shared: true,
+                    redacted: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_answered_proposal_cannot_start_another_attempt() {
+        let mut history = CommandHistory::default();
+        let call = proposed(&mut history, "call_1");
+        history
+            .answer(
+                &call,
+                Answer::NotRun {
+                    reason: "The conversation continued.".into(),
+                },
+                NOW,
+            )
+            .unwrap();
+
+        assert!(
+            history
+                .begin(&call, InvocationId::new(), request("cargo"), NOW)
+                .is_err()
+        );
     }
 
     #[test]

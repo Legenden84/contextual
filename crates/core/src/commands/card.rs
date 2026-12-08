@@ -25,6 +25,10 @@ pub const SAVED_NOTE: &str =
 /// The effects note in a few words, on a card whose command can still run. Nothing is
 /// known about what a command will do, so it says "may" for every command.
 pub const EFFECTS_SHORT: &str = "May change files · not covered by Undo";
+/// Shown before Run, which also authorizes returning the captured result.
+pub const AUTO_SHARE_NOTE: &str =
+    "Run automatically sends the captured output and outcome to the model and saves them \
+     in this chat. Output may contain secrets or contents of files you did not select.";
 /// Shown next to the button that opens the share preview.
 pub const LOCAL_NOTE: &str = "Output stays local until you share it";
 /// Shown next to Stop.

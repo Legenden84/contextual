@@ -32,8 +32,9 @@ pub const MAX_TOOL_RESULT_BYTES: usize = 256 * 1024;
 
 const DESCRIPTION: &str = "Propose one command to run in the user's project. Nothing runs \
 when you call this: the user sees the exact command and decides whether to run it, edit it \
-or reject it, and you receive only what they choose to share. Propose a command only when \
-running it is needed; never describe a command in prose as if it had been run.";
+or reject it. After an approved run, its observed outcome and captured stdout and stderr \
+are returned automatically. Propose a command only when running it is needed; never \
+describe a command in prose as if it had been run.";
 
 /// A call issued by the model, exactly as received.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -4,10 +4,9 @@ The review card for one command the model proposed. It sits under the assistant 
 proposed it, one card per proposal, in the chat's reading column.
 
 This component is not part of the imported design kit (see `SOURCE.md`): it was specified here
-for approved command execution and uses only existing tokens and controls. It is shown only
-when the user has turned on "Let the assistant propose commands" in Settings (the Commands
-group: one switch, off by default, with the effects note and "Takes effect the next time you
-start Contextual").
+for approved command execution and uses only existing tokens and controls. Command execution
+uses the project's native backend or WSL agent; there is no Settings enablement switch.
+Unavailable backends leave execution unavailable.
 
 ## Principle
 
@@ -15,6 +14,10 @@ The model proposes; the user runs. Nothing on the card starts anything except **
 Run approves exactly what the card shows at that moment. The card states what it knows and no
 more: a command that ran is "Finished: exit code 3", not "Failed safely"; an interrupted one
 is "Outcome unknown".
+
+Before Run, the card explains that approval also authorizes automatically sending the
+captured stdout, stderr and outcome to the model and keeping them in the saved conversation.
+Output may contain secrets or contents of files the user did not select.
 
 ## Anatomy
 
@@ -67,8 +70,8 @@ The card is one line when there is nothing to decide, and grows only by what the
 | Waiting for you | `accent-ink` | **Run** or **Run again** (primary, play icon), Edit, Skip | Details |
 | Starting | `ink-muted` | none | Details |
 | Running · 12 s | `ink-muted` | Stop (square icon), the stop note | Details |
-| exit 0 · 18 ms | `success` | "Output stays local." | Details, Run again… |
-| exit N / no exit code / did not start / timed out | `danger` | as above | Details, Run again… |
+| exit 0 · 18 ms | `success` | Result queued or shared | Details, Run again… while unanswered |
+| exit N / no exit code / did not start / timed out | `danger` | as above | Details, Run again… while unanswered |
 | stopped | `warning` | as above | Details, Run again… |
 | Outcome unknown: … | `warning` | Check whether it still runs | Details |
 | Skipped / Not run | `ink-muted` | none | Details |
@@ -92,21 +95,24 @@ is checked by the host and comes back as "Needs review"; it is never run from th
 
 ## Continuing after a command
 
-Running a command sends nothing to the model. The card has no **Share output…** button
-and does not open a sharing preview. Captured output remains available locally; removing
-the button does not enable automatic sharing.
+After an approved command finishes, its captured stdout, stderr and observed outcome are
+queued automatically. There is no second sharing confirmation. Capture limits still apply;
+the model receives truncation flags rather than an assertion that the output is complete.
 
-Under the cards of the latest reply sits the **Continue row**: a primary extra-small
-**Continue** button and one muted sentence summarising what the model will be told.
-Continue sends one request. A command that ran without a staged result is reported as
-"not shared"; a proposal the user has not decided on is reported as not run, and its card
-closes. The row is disabled while a command runs or the model replies.
+Once all proposals in the reply have a Run/Skip decision and post-command disk checks have
+finished, the app sends one continuation containing all correlated results. It does not
+automatically run any command in the next reply. If sibling proposals still await a decision,
+their cards remain actionable; completing one command must not silently skip the others.
 
-The underlying result-staging support remains for debug automation. If a result is staged,
-the card still describes it and offers **Don't share** to withdraw it before Continue.
+The **Continue row** remains available for an explicit continuation, for example after a
+failed send or to leave remaining proposals unrun. A failed or stopped send retains queued
+results in memory and does not automatically retry the conversation indefinitely. Choosing
+**Don't share** before sending withdraws that queued result; it is not a required step.
+The underlying editable-result support remains for debug automation.
 
-A result that shares no outcome ("rejected", "not run", "not shared") carries the call's
-identity, that word and a sentence. Nothing about how a command ended.
+A restart does not reconstruct captured output or automatically resend old results. Legacy
+or unavailable results may still be reported as "not shared". Results without an outcome
+("rejected", "not run", "not shared") carry only the call identity, status and a sentence.
 
 ## Copy
 
@@ -115,7 +121,8 @@ identity, that word and a sentence. Nothing about how a command ended.
   ("Commands may modify files or access the network. Save/Undo does not undo command
   effects.") is in Settings.
 - Stop: "Stopping ends the command. It does not undo what it already did."
-- Output: "Output stays local."
+- Before Run: "Run automatically sends the captured output and outcome to the model and
+  saves them in this chat. Output may contain secrets or contents of files you did not select."
 - Buttons are verbs: Run, Run again, Edit, Skip, Stop, Prepare again, Run again…,
   Review changes, Check whether it still runs, Don't share, Details, Hide details, Continue.
 

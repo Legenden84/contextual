@@ -540,6 +540,126 @@ async fn results_are_returned_with_the_original_call_identity() {
 }
 
 #[tokio::test]
+async fn captured_stdout_and_stderr_reach_each_transport_with_the_call_identity() {
+    use contextual_core::chat::{ThreadState, history, tool_results};
+    use contextual_core::commands::InvocationId;
+    use contextual_core::commands::execution::{
+        CapturedOutput, ExecutionProgress, ExecutionResult, ExecutionStatus,
+    };
+    use contextual_core::commands::history::SharedResult;
+    use contextual_core::location::Location;
+    use contextual_core::logic::prompt::ApiContent;
+
+    let mut thread = ThreadState::fresh();
+    thread
+        .record_command_round(
+            Vec::new(),
+            Some(ApiContent::Text("Check it".into())),
+            "SYS",
+            false,
+            String::new(),
+            vec![usable("call_output", "cargo")],
+            None,
+            &Location::Local,
+            "2026-11-10T12:00:00Z",
+        )
+        .unwrap();
+    let call = thread.commands.records()[0].call.clone();
+    let invocation = InvocationId::new();
+    let command = thread.command(&call).unwrap().request().unwrap().clone();
+    thread
+        .commands
+        .begin(&call, invocation.clone(), command, "2026-11-10T12:00:00Z")
+        .unwrap();
+    let capture = |text: &str| CapturedOutput {
+        text: text.into(),
+        bytes_seen: text.len() as u64,
+        bytes_retained: text.len(),
+        truncated: false,
+        complete: true,
+        read_failed: false,
+    };
+    let result = ExecutionResult {
+        status: ExecutionStatus::Failure,
+        exit_code: Some(3),
+        spawned: true,
+        cancelled: false,
+        timed_out: false,
+        output: ExecutionProgress {
+            stdout: capture("checked \"a.rs\"\n"),
+            stderr: capture("assertion failed\n"),
+        },
+        detail: None,
+        history_error: None,
+    };
+    thread
+        .commands
+        .finish(&call, &invocation, &result, "2026-11-10T12:00:01Z")
+        .unwrap();
+    let attempt = thread.command(&call).unwrap().attempts.last().unwrap();
+    let shared = std::collections::BTreeMap::from([(
+        call.call.clone(),
+        SharedResult::captured(&call, attempt, &result),
+    )]);
+    let answers = thread.plan_answers(&shared).unwrap();
+
+    // Stored Responses, full-history Responses, expired-chain retry, and chat fallback.
+    for (previous, replies, chat) in [
+        (Some("resp_1"), vec![text_reply("Read the failure.")], false),
+        (None, vec![text_reply("Read the failure.")], false),
+        (
+            Some("resp_gone"),
+            vec![
+                refusal(400, "Previous response with id 'resp_gone' not found."),
+                text_reply("Read the failure."),
+            ],
+            false,
+        ),
+        (
+            Some("resp_1"),
+            vec![
+                refusal(404, "Resource not found"),
+                chat_sse(
+                    &[
+                        chat_delta(json!({ "content": "Read the failure." }), None),
+                        chat_delta(json!({}), Some("stop")),
+                    ],
+                    true,
+                ),
+            ],
+            true,
+        ),
+    ] {
+        let (server, script) = provider(replies).await;
+        let events = turn(
+            &client(&server),
+            request(history(&thread), "", previous, tool_results(&answers)),
+        )
+        .await;
+        assert!(error(&events).is_none(), "{events:?}");
+        assert_eq!(text(&events), "Read the failure.");
+
+        let requests = script.requests();
+        let body = &requests.last().unwrap().1;
+        let (items, id_key, output_key) = if chat {
+            (body["messages"].as_array().unwrap(), "tool_call_id", "content")
+        } else {
+            (body["input"].as_array().unwrap(), "call_id", "output")
+        };
+        let item = items
+            .iter()
+            .find(|item| item[id_key] == "call_output" && item.get(output_key).is_some())
+            .unwrap();
+        let output: Value = serde_json::from_str(item[output_key].as_str().unwrap()).unwrap();
+        assert_eq!(output["callId"], "call_output");
+        assert_eq!(output["status"], "failure");
+        assert_eq!(output["exitCode"], 3);
+        assert_eq!(output["stdout"]["text"], "checked \"a.rs\"\n");
+        assert_eq!(output["stderr"]["text"], "assertion failed\n");
+    }
+}
+
+#[tokio::test]
 async fn a_chain_reset_rebuilds_calls_and_results_as_history_and_does_nothing_else() {
     let (server, script) = provider(vec![
         refusal(400, "Previous response with id 'resp_gone' not found."),

@@ -2,16 +2,16 @@
 //!
 //! What the card shows and which actions it offers is decided in
 //! `contextual_core::commands::card`; this view renders that and forwards each click to the
-//! chat model. It decides nothing itself. Output shown here is held in memory only and has
-//! not been sent to the model.
+//! chat model. It decides nothing itself. Run also authorizes automatically returning the
+//! captured result; the card states this before execution.
 
 use contextual_core::chat::UiMessage;
 use contextual_core::commands::CallId;
 use std::collections::HashSet;
 
 use contextual_core::commands::card::{
-    Card, CardInput, CardLine, CardPhase, CardTone, EFFECTS_SHORT, LineWord, SAVED_NOTE,
-    SHARE_WARNING, STOP_NOTE, WordKind, elapsed_between, review_card, short_duration,
+    AUTO_SHARE_NOTE, Card, CardInput, CardLine, CardPhase, CardTone, EFFECTS_SHORT, LineWord,
+    SAVED_NOTE, SHARE_WARNING, STOP_NOTE, WordKind, elapsed_between, review_card, short_duration,
 };
 use contextual_core::commands::execution::ExecutionProgress;
 use contextual_core::commands::history::CommandRecord;
@@ -670,8 +670,8 @@ fn share_preview(
     )
 }
 
-/// Under the cards of the last reply while the model has not been told about them: what it
-/// will be told, and the button that tells it. Continuing is always the user's action.
+/// Pending results and an explicit continuation action for retries or leaving remaining
+/// proposals unrun. Approved runs otherwise continue automatically once decisions are complete.
 fn continue_row(
     chat: &Entity<ChatModel>,
     panel: &WeakEntity<ChatPanel>,
@@ -806,6 +806,7 @@ fn render(
     let captured = live
         .as_ref()
         .and_then(|progress| output(progress, &call, cx));
+    let has_output = captured.is_some();
     let fold = captured.as_ref().map(|_| collapsed);
     let header = card_header(panel, &call, &card, fold, animate, cx);
     let can_run = matches!(
@@ -818,6 +819,10 @@ fn render(
     // What it is for, in the model's words, while that still matters for a decision.
     if let Some(purpose) = card.purpose.as_ref().filter(|_| can_run) {
         body = body.child(div().whitespace_normal().child(text(purpose.clone())));
+        any = true;
+    }
+    if can_run {
+        body = body.child(note(AUTO_SHARE_NOTE, true, cx));
         any = true;
     }
     // A longer script is shown whole: Run approves all of it.
@@ -875,7 +880,7 @@ fn render(
     if let Some(captured) = captured.filter(|_| !collapsed) {
         body = body.child(captured);
         any = true;
-    } else if card.phase == CardPhase::Finished && live.is_some() {
+    } else if card.phase == CardPhase::Finished && live.is_some() && !has_output {
         body = body.child(note("No output", false, cx));
         any = true;
     }
@@ -1024,7 +1029,7 @@ fn render(
         );
     }
     if actions.share && card.staged.is_none() {
-        left.push(quiet("Output stays local."));
+        left.push(quiet("No result is queued for the model."));
     }
     if actions.unshare {
         let (unshare_chat, unshare_call) = (chat.clone(), call.clone());

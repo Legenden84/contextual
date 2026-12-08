@@ -306,9 +306,13 @@ pub struct ChatModel {
     project_epoch: String,
     command_cards: HashMap<CallId, CardRuntime>,
     running: Option<RunningCommand>,
-    /// Results the user chose to share when the conversation continues, by provider call
-    /// identity. In memory only until they are sent.
+    /// Captured results from approved runs, by provider call identity. In memory until sent.
     staged_shares: BTreeMap<String, SharedResult>,
+    /// A newly captured result should continue the conversation once all decisions are made.
+    /// Consumed before sending, so a failed or stopped request never loops automatically.
+    auto_continue_pending: bool,
+    /// Disk baselines are being checked after execution, before another turn can start.
+    command_refreshing: bool,
     /// Cancels the command being launched or running when this chat goes away with its
     /// project, so that nothing keeps running unobserved.
     command_scope: Option<DropGuard>,
@@ -405,6 +409,8 @@ impl ChatModel {
             command_cards: HashMap::new(),
             running: None,
             staged_shares: BTreeMap::new(),
+            auto_continue_pending: false,
+            command_refreshing: false,
             command_scope: None,
             command_done: None,
             files_changed: None,
@@ -580,6 +586,7 @@ impl ChatModel {
             cx.notify();
             return;
         }
+        self.auto_continue_pending = false;
         self.pending = None;
         let token = CancellationToken::new();
         self.cancel = Some(token.clone());
@@ -1248,9 +1255,8 @@ impl ChatModel {
         }) else {
             return;
         };
-        // Every command call the model made in its last reply is answered with this request:
-        // rejected, not run, "ran, result not shared", or exactly the result the user chose
-        // to share in the preview. Nothing else about a command is sent.
+        // Every call in the last reply gets a correlated result: captured output from an
+        // approved run, an explicit decision, or a legacy result whose output is unavailable.
         let answers = match base.plan_answers(&staged) {
             Ok(answers) => answers,
             Err(error) => {
@@ -1738,9 +1744,21 @@ impl ChatModel {
 
     // ------------------------------------------------------------------ commands
 
-    /// A command started from this chat is running.
+    /// A command is starting, running, or having its disk effects checked.
     pub fn command_running(&self) -> bool {
         self.running.is_some()
+            || self.command_refreshing
+            || self.command_cards.values().any(|card| card.starting)
+    }
+
+    /// A captured result can be sent without another user action. Pending sibling
+    /// proposals still require their own Run or Skip decisions.
+    pub fn auto_continue_ready(&self) -> bool {
+        self.auto_continue_pending
+            && !self.streaming()
+            && !self.saving
+            && !self.command_running()
+            && self.thread.command_decisions_complete()
     }
 
     /// Refuses project navigation while work could be left unobserved or unfinished.
@@ -1823,6 +1841,7 @@ impl ChatModel {
             }
             return;
         }
+        self.command_refreshing = true;
         let (host, root) = (self.host.clone(), self.root(cx));
         let generation = self.thread_generation;
         let checked = paths.clone();
@@ -1840,6 +1859,7 @@ impl ChatModel {
                 if this.thread_generation != generation {
                     return;
                 }
+                this.command_refreshing = false;
                 // A file that cannot be read now counts as changed.
                 let mut disk: BTreeMap<String, Option<String>> =
                     paths.into_iter().map(|path| (path, None)).collect();
@@ -1986,9 +2006,9 @@ impl ChatModel {
         turn.filter(|_| !calls.is_empty())
     }
 
-    /// Continues the conversation with command results only: the user typed nothing. One
-    /// request, which answers every open call of the last reply. Any commands in the reply
-    /// come back as proposals awaiting review.
+    /// Continues with command results: automatically after approved runs, or through
+    /// Continue for a retry or an explicit decision to leave remaining proposals unrun.
+    /// Any commands in the reply are new proposals awaiting approval.
     pub fn continue_commands(&mut self, env: SendEnv, rules_on: Vec<Rule>, cx: &mut Context<Self>) {
         if self.streaming()
             || self.saving
@@ -1997,7 +2017,16 @@ impl ChatModel {
         {
             return;
         }
-        let env = self.on_thread_model(env);
+        self.auto_continue_pending = false;
+        let Some(env) = self.on_thread_model(env) else {
+            self.note(
+                "Command results were not sent: the model that proposed them is no longer \
+                 configured. Choose a configured model and send a message to continue.",
+                Tone::Warn,
+            );
+            cx.notify();
+            return;
+        };
         self.pending = None;
         let token = CancellationToken::new();
         self.cancel = Some(token.clone());
@@ -2042,23 +2071,20 @@ impl ChatModel {
         self._tasks.push(task);
     }
 
-    /// Several models: a turn that continues the last reply (command results) goes to the
-    /// model that wrote it. If that model is no longer configured, the most capable one
-    /// takes over, with the whole transcript.
-    fn on_thread_model(&mut self, mut env: SendEnv) -> SendEnv {
-        let model = env.routing.as_ref().map(|r| {
-            self.thread
+    /// Command results go to the model that proposed the command. Never silently choose
+    /// a different deployment for an automatic continuation.
+    fn on_thread_model(&mut self, mut env: SendEnv) -> Option<SendEnv> {
+        if let Some(routing) = &env.routing {
+            let model = self
+                .thread
                 .model
                 .as_deref()
-                .and_then(|name| r.routing.get(name))
-                .unwrap_or_else(|| r.routing.strongest())
-                .clone()
-        });
-        if let Some(model) = model {
+                .and_then(|name| routing.routing.get(name))?
+                .clone();
             self.thread.use_model(&model.name);
             env.use_model(&model);
         }
-        env
+        Some(env)
     }
 
     /// Selects the model for new messages. `None` restores automatic routing.
@@ -2259,6 +2285,15 @@ impl ChatModel {
         if self.streaming() || self.saving || self.command_running() {
             return;
         }
+        let Some(record) = self.thread.commands.get(&call) else {
+            return;
+        };
+        if record.answered.is_some()
+            || record.rejected_at.is_some()
+            || record.attempts.len() >= contextual_core::commands::history::MAX_ATTEMPTS
+        {
+            return;
+        }
         let Some(shown) = self.project.read(cx).commands.plan(&call).cloned() else {
             return;
         };
@@ -2269,6 +2304,8 @@ impl ChatModel {
             Ok(approval) => approval,
             Err(error) => return self.fail_card(&call, error.message, cx),
         };
+        // A previous attempt's output must never be returned as this attempt's result.
+        self.staged_shares.remove(&call.call);
         let card = self.card_mut(&call);
         card.starting = true;
         card.error = None;
@@ -2395,22 +2432,40 @@ impl ChatModel {
             };
             match result {
                 Ok(result) => {
-                    if this.thread.id == thread_id {
-                        let _ = this.thread.commands.finish(
+                    let shared = if this.thread.id == thread_id {
+                        match this.thread.commands.finish(
                             &call,
                             &invocation,
                             &result,
                             &contextual_core::threads::now_iso(),
-                        );
-                    }
+                        ) {
+                            Ok(()) => this
+                                .thread
+                                .command(&call)
+                                .and_then(|record| record.attempts.last())
+                                .map(|attempt| SharedResult::captured(&call, attempt, &result)),
+                            Err(error) => {
+                                this.card_mut(&call).error = Some(error.message);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     if let Some(detail) = result.detail.clone().filter(|_| !result.spawned) {
                         this.card_mut(&call).error = Some(detail);
                     }
                     let held = this.project.update(cx, |project, _| {
                         project.commands.finished(&call, &invocation, result)
                     });
-                    if let Err(error) = held {
-                        this.card_mut(&call).error = Some(error.message);
+                    match held {
+                        Ok(()) => {
+                            if let Some(shared) = shared {
+                                this.staged_shares.insert(call.call.clone(), shared);
+                                this.auto_continue_pending = true;
+                            }
+                        }
+                        Err(error) => this.card_mut(&call).error = Some(error.message),
                     }
                     this.save_thread(cx);
                 }
@@ -2761,6 +2816,7 @@ impl ChatModel {
         }
         self.command_cards.clear();
         self.staged_shares.clear();
+        self.auto_continue_pending = false;
         self.contents.clear();
         self.reference_only.clear();
         self.pending = None;
@@ -2915,7 +2971,11 @@ impl ChatModel {
                 return;
             };
             this.update(cx, |this, cx| {
-                if this.streaming() || this.saving || this.thread_generation != generation {
+                if this.streaming()
+                    || this.saving
+                    || this.command_running()
+                    || this.thread_generation != generation
+                {
                     return;
                 }
                 let changes = saved.pending_changes();
@@ -2946,6 +3006,7 @@ impl ChatModel {
                 this.thread = saved.thread;
                 this.command_cards.clear();
                 this.staged_shares.clear();
+                this.auto_continue_pending = false;
                 // A command that was running when the app stopped has an unknown outcome.
                 // Nothing is approved or started by opening a chat.
                 let interrupted = this
@@ -3099,7 +3160,7 @@ impl ChatModel {
         cx: &mut Context<Self>,
     ) {
         let picked = self.included();
-        if picked.is_empty() || self.saving || self.streaming() {
+        if picked.is_empty() || self.saving || self.streaming() || self.command_running() {
             return;
         }
         self.saving = true;
@@ -3175,7 +3236,7 @@ impl ChatModel {
         on_undone: impl FnOnce(&mut gpui_kit::App) + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.streaming() || self.saving {
+        if self.streaming() || self.saving || self.command_running() {
             return;
         }
         let Some(backup_id) = self.toast.as_ref().and_then(|t| t.backup_id.clone()) else {
