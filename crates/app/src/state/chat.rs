@@ -286,6 +286,7 @@ pub struct ChatModel {
     pub saving: bool,
     pub save_error: Option<String>,
     pub toast: Option<Toast>,
+    toast_timer: Option<Task<()>>,
     pub threads: Vec<ThreadSummary>,
     /// Changes when a checkpoint or saved-history listing is published, never on deltas.
     pub threads_revision: u64,
@@ -393,6 +394,7 @@ impl ChatModel {
             saving: false,
             save_error: None,
             toast: None,
+            toast_timer: None,
             threads: Vec::new(),
             threads_revision: 0,
             threads_request: 0,
@@ -1769,13 +1771,12 @@ impl ChatModel {
             || self.command_cards.values().any(|card| card.starting)
             || self.project.read(cx).commands.busy()
         {
-            self.toast = Some(Toast {
+            self.show_toast(Toast {
                 title: "Project is busy".into(),
                 detail: "Wait for the current operation to finish, or stop it before switching projects. If a command's outcome is unknown, check it first.".into(),
                 error: true,
                 backup_id: None,
-            });
-            cx.notify();
+            }, cx);
             return false;
         }
         true
@@ -2868,13 +2869,15 @@ impl ChatModel {
     }
 
     fn conversation_save_failed(&mut self, cx: &mut Context<Self>) {
-        self.toast = Some(Toast {
-            title: "Could not save the conversation".into(),
-            detail: "It stays open, but the latest messages may be missing after a restart.".into(),
-            error: true,
-            backup_id: None,
-        });
-        cx.notify();
+        self.show_toast(
+            Toast {
+                title: "Could not save the conversation".into(),
+                detail: "It stays open, but the latest messages may be missing after a restart.".into(),
+                error: true,
+                backup_id: None,
+            },
+            cx,
+        );
     }
 
     fn save_thread(&mut self, cx: &mut Context<Self>) {
@@ -3049,13 +3052,15 @@ impl ChatModel {
         if !self.command_running() {
             return false;
         }
-        self.toast = Some(Toast {
-            title: "A command is running".into(),
-            detail: "Stop it or wait for it to finish before switching chats.".into(),
-            error: true,
-            backup_id: None,
-        });
-        cx.notify();
+        self.show_toast(
+            Toast {
+                title: "A command is running".into(),
+                detail: "Stop it or wait for it to finish before switching chats.".into(),
+                error: true,
+                backup_id: None,
+            },
+            cx,
+        );
         true
     }
 
@@ -3212,12 +3217,15 @@ impl ChatModel {
                         this.undo_changes = picked.clone();
                         this.context_revision = this.context_revision.wrapping_add(1);
                         let (title, detail) = chat::saved_toast(&picked, branch.as_deref());
-                        this.toast = Some(Toast {
-                            title,
-                            detail,
-                            error: false,
-                            backup_id: r.backup_id,
-                        });
+                        this.show_toast(
+                            Toast {
+                                title,
+                                detail,
+                                error: false,
+                                backup_id: r.backup_id,
+                            },
+                            cx,
+                        );
                         this.save_dialog_open = false;
                         this.save_thread(cx);
                         on_saved(cx);
@@ -3255,7 +3263,7 @@ impl ChatModel {
             let result = job.await;
             this.update(cx, |this, cx| {
                 this.saving = false;
-                this.toast = Some(match result {
+                let toast = match result {
                     Ok(r) => {
                         let restored =
                             chat::merge_pending_changes(&this.undo_changes, this.changes_ref());
@@ -3286,7 +3294,8 @@ impl ChatModel {
                         error: true,
                         backup_id: None,
                     },
-                });
+                };
+                this.show_toast(toast, cx);
                 on_undone(cx);
                 cx.notify();
             })
@@ -3312,7 +3321,25 @@ impl ChatModel {
         cx.notify();
     }
 
+    fn show_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {
+        const DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+
+        // Cancel the previous timer so it cannot dismiss a newer notification.
+        self.toast_timer.take();
+        self.toast = Some(toast);
+        let timer = cx.background_executor().timer(DURATION);
+        self.toast_timer = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.toast = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast_timer.take();
         self.toast = None;
         cx.notify();
     }

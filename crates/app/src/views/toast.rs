@@ -1,4 +1,4 @@
-//! Toasts (design spec: Toast): persistent save confirmation with Undo and transient zoom feedback.
+//! Toasts (design spec: Toast): transient save confirmation with Undo and zoom feedback.
 
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
