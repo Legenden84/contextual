@@ -149,7 +149,7 @@ impl CodeViews {
         {
             if entry.source != source {
                 // Streaming appends should not move an existing selection or replace the
-                // whole buffer. Collapse and validated replacements do replace the buffer.
+                // whole buffer. Validated replacements do replace the buffer.
                 if let Some(suffix) = source.strip_prefix(&entry.source) {
                     entry.editor.update(cx, |editor, cx| {
                         let selection = editor.selected_range();
@@ -177,6 +177,9 @@ impl CodeViews {
                 .language(language)
                 .line_number(true)
                 .soft_wrap(false)
+                // Read-only previews should end at the last line, not scroll into
+                // the editor's default half-viewport of empty trailing space.
+                .scroll_beyond_last_line(Some(0))
                 .default_value(source.to_owned());
             editor.set_readonly(true, cx);
             editor
@@ -380,8 +383,10 @@ fn code_block<F: Fn(&mut App) + 'static>(
     let lines = shown.split('\n').count();
     let height =
         (px(contextual_theme::type_style::CODE.line_height) * lines as f32 + sp(4)).min(budget);
-    let editor = code_views.editor(id.clone(), shown, lang, window, cx);
-    // Copy the source, never the numbered gutter or the truncated preview.
+    // The excerpt limits the card's height, never the editor's contents. Scrolling
+    // must reach the whole file even before the user expands the preview.
+    let editor = code_views.editor(id.clone(), code, lang, window, cx);
+    // Copy the source, never the numbered gutter or just the visible lines.
     let copy_text = code.to_string();
     div()
         .w_full()
@@ -447,9 +452,9 @@ fn code_block<F: Fn(&mut App) + 'static>(
                         Button::new(
                             ElementId::Name(format!("{id}-more").into()),
                             if expanded {
-                                "Show fewer lines".to_owned()
+                                "Shrink preview"
                             } else {
-                                format!("Show {hidden} more lines")
+                                "Expand preview"
                             },
                         )
                         .size(ButtonSize::Xs)
@@ -459,19 +464,17 @@ fn code_block<F: Fn(&mut App) + 'static>(
                             on_expand(cx);
                         }),
                     )
-                    .when(expanded, |d| {
-                        d.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .type_style(contextual_theme::type_style::UI_SMALL)
-                                .text_color(hsla(c.ink_muted))
-                                .child("Scroll within code to see more lines"),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .type_style(contextual_theme::type_style::UI_SMALL)
+                            .text_color(hsla(c.ink_muted))
+                            .child("Scroll within code to see more lines"),
+                    ),
             )
         })
 }
